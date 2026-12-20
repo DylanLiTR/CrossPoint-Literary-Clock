@@ -4,6 +4,7 @@
 #include <Epub/converters/PngToFramebufferConverter.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <HalStorage.h>
@@ -38,6 +39,8 @@ constexpr char TRANSPARENT_SLEEP_ROOT_BMP[] = "/sleep-overlay.bmp";
 constexpr char TRANSPARENT_SLEEP_ROOT_PNG[] = "/sleep-overlay.png";
 constexpr char TRANSPARENT_SLEEP_DIR[] = "/.sleep-overlay";
 constexpr char TRANSPARENT_SLEEP_LEGACY_DIR[] = "/sleep-overlay";
+constexpr char CLOCK_WALLPAPER_DIR[] = "/.sleep-clock";
+constexpr char CLOCK_WALLPAPER_LEGACY_DIR[] = "/sleep-clock";
 constexpr size_t MAX_SLEEP_FILE_NAME_LEN = 256;
 constexpr uint8_t MIN_VISIBLE_ALPHA = 8;
 
@@ -537,6 +540,8 @@ void SleepActivity::onEnter() {
       } else {
         return renderCustomSleepScreen();
       }
+    case (CrossPointSettings::SLEEP_SCREEN_MODE::CLOCK_WALLPAPER):
+      return renderClockWallpaperSleepScreen();
     default:
       return renderDefaultSleepScreen();
   }
@@ -579,6 +584,71 @@ void SleepActivity::renderCustomSleepScreen() const {
   }
 
   renderDefaultSleepScreen();
+}
+
+void SleepActivity::renderClockWallpaperSleepScreen() const {
+  uint8_t localHour = 0;
+  uint8_t localMinute = 0;
+  if (!halClock.getLocalTime(SETTINGS.clockUtcOffsetQ, SETTINGS.clockDstAuto, localHour, localMinute)) {
+    LOG_ERR("SLP", "Clock wallpaper: RTC unavailable, connect WiFi to sync time");
+  }
+
+  // Find the directory containing clock wallpaper BMPs
+  const char* dir = CLOCK_WALLPAPER_DIR;
+  char probe[64];
+  snprintf(probe, sizeof(probe), "%s/%02d_%02d.bmp", dir, localHour, localMinute);
+  if (!Storage.exists(probe)) {
+    dir = CLOCK_WALLPAPER_LEGACY_DIR;
+    snprintf(probe, sizeof(probe), "%s/%02d_%02d.bmp", dir, localHour, localMinute);
+    if (!Storage.exists(probe)) {
+      LOG_ERR("SLP", "Clock wallpaper: %02d_%02d.bmp not found, falling back to default", localHour, localMinute);
+      return renderDefaultSleepScreen();
+    }
+  }
+
+  // Select the variant to display. Optimization: if _1 doesn't exist, there's
+  // only one variant — skip cycle index update and SD probing.
+  char path[64];
+  snprintf(probe, sizeof(probe), "%s/%02d_%02d_1.bmp", dir, localHour, localMinute);
+  if (!Storage.exists(probe)) {
+    // Single variant — use the base file directly
+    snprintf(path, sizeof(path), "%s/%02d_%02d.bmp", dir, localHour, localMinute);
+  } else {
+    // Multiple variants — count and cycle
+    uint8_t variantCount = 2;  // base + _1
+    for (uint8_t n = 2; n < 255; n++) {
+      snprintf(probe, sizeof(probe), "%s/%02d_%02d_%u.bmp", dir, localHour, localMinute, n);
+      if (!Storage.exists(probe)) break;
+      variantCount++;
+    }
+    const uint8_t pick = APP_STATE.clockWallpaperCycleIndex % variantCount;
+    APP_STATE.clockWallpaperCycleIndex++;
+    APP_STATE.saveToFile();
+
+    if (pick == 0) {
+      snprintf(path, sizeof(path), "%s/%02d_%02d.bmp", dir, localHour, localMinute);
+    } else {
+      snprintf(path, sizeof(path), "%s/%02d_%02d_%u.bmp", dir, localHour, localMinute, pick);
+    }
+  }
+
+  HalFile file;
+  if (!Storage.openFileForRead("SLP", path, file)) {
+    LOG_ERR("SLP", "Clock wallpaper: failed to open %s", path);
+    return renderDefaultSleepScreen();
+  }
+
+  LOG_DBG("SLP", "Clock wallpaper: loading %s", path);
+  Bitmap bitmap(file, true);
+  const auto err = bitmap.parseHeaders();
+  if (err != BmpReaderError::Ok) {
+    LOG_ERR("SLP", "Clock wallpaper: failed to parse %s (%s)", path, Bitmap::errorToString(err));
+    file.close();
+    return renderDefaultSleepScreen();
+  }
+
+  renderBitmapSleepScreen(bitmap);
+  file.close();
 }
 
 // Sleep screens paint with a single HALF refresh (stock parity): the OEM X4

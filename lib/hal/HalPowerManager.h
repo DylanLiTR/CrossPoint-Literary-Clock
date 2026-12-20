@@ -44,6 +44,21 @@ class HalPowerManager {
   // the winner's wake sources and leave it sleeping with none armed.
   SemaphoreHandle_t sleepMutex = nullptr;
 
+  // Bounded replacement for the SDK's unbounded waitForPowerButtonRelease():
+  // poll the power-button pin until released, but give up after
+  // POWER_BUTTON_RELEASE_TIMEOUT_MS. A floating/misread power line reading
+  // "pressed" forever would otherwise spin here indefinitely, hanging the
+  // device on the sleep screen (never arming the wake source, never sleeping) —
+  // the clock-wallpaper freeze. Timing out still arms the wake source and
+  // sleeps: a genuinely still-held button then just re-wakes once, which the
+  // normal wake path handles, instead of freezing.
+  void waitForPowerButtonReleaseBounded() const;
+
+  // Cap on the release wait. Comfortably longer than any real button release
+  // (tens of ms) so the common path is unaffected, short enough that a stuck
+  // read can't strand the device.
+  static constexpr unsigned long POWER_BUTTON_RELEASE_TIMEOUT_MS = 3000;
+
  public:
 #if BOARD_HAS_PSRAM
   static constexpr int LOW_POWER_FREQ = 80;  // MHz
@@ -70,9 +85,15 @@ class HalPowerManager {
   // Control CPU frequency for power saving
   void setPowerSaving(bool enabled);
 
-  // Setup wake up GPIO and enter deep sleep
+  // Setup wake up GPIO and enter deep sleep. Does not return (the chip resets on
+  // wake); ends in the SDK's [[noreturn]] deepSleep().
   // Should be called inside main loop() to handle the currentLockMode
-  void startDeepSleep(HalGPIO& gpio) const;
+  [[noreturn]] void startDeepSleep(HalGPIO& gpio) const;
+
+  // Setup wake up GPIO + timer and enter deep sleep. The device will wake after
+  // `sleepSeconds` seconds OR when the power button is pressed, whichever comes
+  // first. Does not return (the chip resets on wake).
+  [[noreturn]] void startDeepSleepWithTimer(HalGPIO& gpio, uint32_t sleepSeconds) const;
 
   // Light-sleep the CPU for LIGHT_SLEEP_SLICE_MS (timer wake; buttons are polled on
   // wake at the same cadence as the delay() this replaces). Returns false WITHOUT

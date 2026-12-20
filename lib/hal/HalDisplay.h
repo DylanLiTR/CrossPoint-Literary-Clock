@@ -108,6 +108,12 @@ class HalDisplay {
   uint16_t getDisplayWidthBytes() const;
   uint32_t getBufferSize() const;
 
+  // Seed the controller's "previous frame" plane with the current framebuffer
+  // contents so that a subsequent FAST_REFRESH only drives changed pixels (no flash).
+  // Call after begin() and after loading the old frame into getFrameBuffer(), but
+  // before drawing the new frame. No-op on controllers that self-manage their baseline.
+  void seedPreviousFrame();
+
  private:
   EInkDisplay einkDisplay;
 };

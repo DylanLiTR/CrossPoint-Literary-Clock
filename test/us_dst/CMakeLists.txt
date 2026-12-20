@@ -1,0 +1,7 @@
+add_executable(UsDstTest UsDstTest.cpp)
+target_link_libraries(UsDstTest PRIVATE crosspoint_test_common GTest::gtest_main)
+gtest_discover_tests(UsDstTest)
+
+add_executable(ClockOffsetStepTest ClockOffsetStepTest.cpp)
+target_link_libraries(ClockOffsetStepTest PRIVATE crosspoint_test_common GTest::gtest_main)
+gtest_discover_tests(ClockOffsetStepTest)

@@ -1,4 +1,5 @@
 .pio
+*.bmp
 .idea
 .DS_Store
 .vscode

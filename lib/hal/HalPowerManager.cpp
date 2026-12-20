@@ -66,6 +66,29 @@ void HalPowerManager::setPowerSaving(bool enabled) {
   // Otherwise, no change needed
 }
 
+void HalPowerManager::waitForPowerButtonReleaseBounded() const {
+  const int8_t pin = BoardConfig::ACTIVE.input.power;
+  if (pin < 0) return;
+  const bool activeHigh = BoardConfig::ACTIVE.input.powerActiveHigh;
+
+  // Match the SDK's release-poll setup: hold the idle level with the opposite
+  // pull so the reading is defined, and treat the active level as "pressed".
+  pinMode(pin, activeHigh ? INPUT_PULLDOWN : INPUT_PULLUP);
+  const int pressedLevel = activeHigh ? HIGH : LOW;
+
+  // Common case (already released, or released within a few polls) exits on the
+  // first non-pressed read — identical to the unbounded SDK loop. The deadline
+  // only caps the pathological stuck/misread case that caused the freeze.
+  const unsigned long start = millis();
+  while (digitalRead(pin) == pressedLevel) {
+    if (millis() - start >= POWER_BUTTON_RELEASE_TIMEOUT_MS) {
+      LOG_ERR("PWR", "Power button release timed out (%lu ms); sleeping anyway", POWER_BUTTON_RELEASE_TIMEOUT_MS);
+      return;
+    }
+    delay(50);
+  }
+}
+
 void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
 #ifdef ENABLE_SERIAL_LOG
   // Tear down HWCDC so the host sees a clean disconnect and the peripheral
@@ -101,9 +124,37 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
   // guarantees that ordering).
   freeink::PowerManager::powerDownRailsForSleep();
 
-  // Waits for the power button to be physically released (so holding it doesn't
-  // immediately wake the device again), then arms the wake source and sleeps.
-  freeink::PowerManager::deepSleepUntilPowerButton();
+  // Wait for the power button to be physically released (so holding it doesn't
+  // immediately wake the device again), then arm the wake source and sleep.
+  // Uses the bounded wait rather than the SDK's deepSleepUntilPowerButton()
+  // convenience wrapper, whose release poll is unbounded and can hang forever on
+  // a misread pin.
+  waitForPowerButtonReleaseBounded();
+  freeink::PowerManager::armPowerButtonWakeup();
+  freeink::PowerManager::deepSleep();
+}
+
+void HalPowerManager::startDeepSleepWithTimer(HalGPIO& /*gpio*/, uint32_t sleepSeconds) const {
+#ifdef ENABLE_SERIAL_LOG
+  logSerial.end();
+#endif
+
+  // NOTE: Unlike startDeepSleep(), we do NOT drive GPIO13 low on Xteink C3
+  // boards here. GPIO13 gates the battery MOSFET — driving it low would cut
+  // power entirely, preventing the timer wake from ever firing. The device
+  // must remain battery-powered through the timer sleep period.
+
+  freeink::PowerManager::powerDownRailsForSleep();
+
+  // Arm both timer and power-button wake sources. The device will wake on
+  // whichever fires first: the timer (to update the clock wallpaper) or the
+  // user pressing the power button (to resume normal operation). The release
+  // wait is bounded so a misread power pin can't hang the per-minute clock-
+  // wallpaper wake here (the freeze symptom) — on timeout we still arm and sleep.
+  waitForPowerButtonReleaseBounded();
+  freeink::PowerManager::armPowerButtonWakeup();
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleepSeconds) * 1000000ULL);
+  freeink::PowerManager::deepSleep();
 }
 
 bool HalPowerManager::lightSleep(const HalGPIO& gpio) const {

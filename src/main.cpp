@@ -1,5 +1,7 @@
 #include <Arduino.h>
+#include <Bitmap.h>
 #include <BoardConfig.h>
+#include <ClockWallpaperStage.h>
 #include <Epub.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
@@ -16,6 +18,7 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <builtinFonts/all.h>
+#include <esp_sleep.h>
 
 #include <cstring>
 
@@ -26,6 +29,7 @@
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
 #include "SdCardFontSystem.h"
+#include "WifiCredentialStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
@@ -34,6 +38,7 @@
 #include "images/LoadingIcon.h"
 #include "util/ButtonNavigator.h"
 #include "util/ScreenshotUtil.h"
+#include "util/TaskWatchdog.h"
 
 GfxRenderer renderer(display);
 MappedInputManager mappedInputManager(gpio, renderer);
@@ -122,6 +127,34 @@ constexpr uint32_t SILENT_REBOOT_MAGIC = 0xC1EAB007;
 constexpr uint32_t SILENT_REBOOT_TARGET_HOME = 0;
 constexpr uint32_t SILENT_REBOOT_TARGET_READER = 1;
 
+// Clock-wallpaper state kept in RTC memory so per-minute wakes cost zero flash
+// writes. RTC_NOINIT survives deep sleep (which is all we need — the exact
+// variant last shown does not need to survive a hard power loss). A magic word
+// validates the block on cold boot, where RTC_NOINIT is uninitialized garbage.
+constexpr uint32_t CLOCK_WALLPAPER_RTC_MAGIC = 0xC10CC1A0;
+RTC_NOINIT_ATTR uint32_t clockWallpaperRtcMagic;
+RTC_NOINIT_ATTR uint8_t clockWallpaperCycleIndexRtc;
+// Per-minute-slot variant-count cache (0 = "unknown, must rescan"). Keyed by the
+// minute-of-day so a slot's count is only scanned from flash once per boot.
+RTC_NOINIT_ATTR uint16_t clockWallpaperCachedSlot;  // minute-of-day (0-1439), 0xFFFF = none
+RTC_NOINIT_ATTR uint8_t clockWallpaperCachedVariants;
+// WiFi/NTP backoff: consecutive failed hourly sync attempts. After a few
+// failures the sync is attempted less often to avoid burning the WiFi radio
+// every hour when the saved AP is out of range.
+RTC_NOINIT_ATTR uint8_t clockWallpaperNtpFailCount;
+RTC_NOINIT_ATTR uint8_t clockWallpaperHoursSinceSync;
+// One-byte breadcrumb: which fast-path stage is in flight. Guarded by the same
+// magic word as the fields above so it is only read as meaningful once the block
+// is initialized. Survives a TWDT panic reset, so /crash_report.txt can name the
+// stalled stage (enum + extern declared in ClockWallpaperStage.h).
+RTC_NOINIT_ATTR ClockWallpaperStage clockWallpaperStageRtc;
+
+// Task Watchdog budget for the clock-wallpaper fast path. Must exceed the
+// longest single fed stage (the X3 e-ink waitBusy 30 s cap) with margin; the
+// WDT is fed between coarse stages, so it only needs to cover one stage, not
+// their sum. constexpr keeps it flash-resident with zero DRAM cost.
+static constexpr uint32_t FAST_PATH_WDT_TIMEOUT_MS = 45000;
+
 // How the device is coming back to life, resolved once at boot. Both resume
 // flows suppress the splash and leave the panel holding its pre-boot frame; a
 // plain boot shows the splash. See setup() for the resolution.
@@ -186,6 +219,236 @@ static bool loadSleepFrameBuffer() {
   return true;
 }
 
+// Initialize the clock-wallpaper RTC state block on cold boot (RTC_NOINIT holds
+// garbage until the magic word is set). No-op once initialized, so it's cheap to
+// call on every wake.
+static void ensureClockWallpaperRtcState() {
+  if (clockWallpaperRtcMagic == CLOCK_WALLPAPER_RTC_MAGIC) return;
+  clockWallpaperRtcMagic = CLOCK_WALLPAPER_RTC_MAGIC;
+  clockWallpaperCycleIndexRtc = 0;
+  clockWallpaperCachedSlot = 0xFFFF;
+  clockWallpaperCachedVariants = 0;
+  clockWallpaperNtpFailCount = 0;
+  clockWallpaperHoursSinceSync = 0;
+  clockWallpaperStageRtc = ClockWallpaperStage::NONE;
+}
+
+// Fast path for clock wallpaper timer wake: render the next minute's BMP and
+// go back to deep sleep without initializing the full activity system, fonts, etc.
+// Called early in setup() when the wakeup reason is TimerWake and clock wallpaper
+// mode is active. Does not return (enters deep sleep at the end).
+[[noreturn]] static void clockWallpaperTimerWakeRender() {
+  ensureClockWallpaperRtcState();
+
+  // Arm the Task Watchdog as a hardware backstop for driver-level stalls on this
+  // path (SdFat under portMAX_DELAY, WiFi/flash teardown, e-ink waitBusy). It is
+  // fed only at coarse stage boundaries below; FAST_PATH_WDT_TIMEOUT_MS exceeds
+  // the longest single fed stage so a normal slow refresh never trips it. Arduino
+  // already inits the TWDT at boot, so init may return ESP_ERR_INVALID_STATE —
+  // reconfigure in that case. On any failure, proceed WITHOUT the backstop rather
+  // than aborting (esp_task_wdt_reset below is a no-op when not subscribed).
+  esp_task_wdt_config_t cfg{};
+  cfg.timeout_ms = FAST_PATH_WDT_TIMEOUT_MS;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic = true;
+  esp_err_t err = esp_task_wdt_init(&cfg);
+  if (err == ESP_ERR_INVALID_STATE) {
+    err = esp_task_wdt_reconfigure(&cfg);
+  }
+  if (err != ESP_OK) {
+    LOG_ERR("CLK", "TWDT init failed: %d", (int)err);
+  } else {
+    const esp_err_t addErr = esp_task_wdt_add(nullptr);
+    if (addErr != ESP_OK) {
+      LOG_ERR("CLK", "TWDT add failed: %d", (int)addErr);
+    }
+  }
+
+  // Read current UTC time and apply timezone offset. Do this BEFORE powering up
+  // the display so any hourly WiFi/NTP work happens with the panel controller off.
+  clockWallpaperStageRtc = ClockWallpaperStage::TIME;
+  uint8_t localHour = 0, localMinute = 0;
+  const bool haveTime = halClock.getLocalTime(SETTINGS.clockUtcOffsetQ, SETTINGS.clockDstAuto, localHour, localMinute);
+
+  // Without a valid clock the computed minute is meaningless (localHour/Minute
+  // stayed 0), so it must NOT count as an hour boundary — otherwise every wake
+  // would trigger the expensive WiFi/NTP attempt. A bootstrap sync is still
+  // attempted below, gated by the same backoff counter so it isn't every wake.
+  const bool isHourBoundary = haveTime && (localMinute == 0);
+  const bool needsTimeBootstrap = !haveTime;
+
+  // Coarse stage boundary: TIME read done, entering WIFI.
+  clockWallpaperStageRtc = ClockWallpaperStage::WIFI;
+  resetTaskWatchdogIfSubscribed();
+
+  // On the hour: attempt an NTP sync to keep the clock accurate, while the display
+  // is still powered off. A failed WiFi association is the single most expensive
+  // thing in this path (~5s radio-on), so back off when the AP is unreachable:
+  // sync every hour normally, but after repeated failures stretch the interval to
+  // every 4h, then every 8h, so a device out of range doesn't burn the radio
+  // hourly. Any success resets the backoff.
+  if (isHourBoundary || needsTimeBootstrap) {
+    clockWallpaperHoursSinceSync++;
+
+    // Backoff interval (hours) as a function of consecutive failures.
+    uint8_t syncIntervalHours = 1;
+    if (clockWallpaperNtpFailCount >= 5) {
+      syncIntervalHours = 8;
+    } else if (clockWallpaperNtpFailCount >= 3) {
+      syncIntervalHours = 4;
+    }
+
+    if (clockWallpaperHoursSinceSync >= syncIntervalHours) {
+      WIFI_STORE.loadFromFile();
+      const std::string ssid = WIFI_STORE.getLastConnectedSsid();
+      bool synced = false;
+      if (!ssid.empty()) {
+        const auto cred = WIFI_STORE.findCredential(ssid);
+        if (cred.has_value()) {
+          WiFi.mode(WIFI_STA);
+          WiFi.begin(ssid.c_str(), cred->password.c_str());
+          const unsigned long t0 = millis();
+          while (WiFi.status() != WL_CONNECTED && millis() - t0 < 5000) {
+            delay(100);
+          }
+          if (WiFi.status() == WL_CONNECTED && halClock.syncFromNTP()) {
+            synced = true;
+            // Re-read time after sync; recompute the minute (hour render is robust
+            // to the sync landing a second or two into the new minute).
+            halClock.getLocalTime(SETTINGS.clockUtcOffsetQ, SETTINGS.clockDstAuto, localHour, localMinute);
+          }
+          WiFi.disconnect(true);
+          WiFi.mode(WIFI_OFF);
+        }
+      }
+
+      // Attempt made this hour: reset the hours counter regardless. On success
+      // clear the failure streak; on failure grow it (capped) so the interval
+      // widens.
+      clockWallpaperHoursSinceSync = 0;
+      if (synced) {
+        clockWallpaperNtpFailCount = 0;
+      } else if (clockWallpaperNtpFailCount < 255) {
+        clockWallpaperNtpFailCount++;
+      }
+    }
+  }
+
+  // Coarse stage boundary: WIFI done, entering DISPLAY bring-up.
+  clockWallpaperStageRtc = ClockWallpaperStage::PAINT;
+  resetTaskWatchdogIfSubscribed();
+
+  // Bring up the display and renderer minimally (no fonts, no activity manager).
+  display.begin(true);  // seamless = true: no panel clear, no splash
+  renderer.begin();
+
+  // For non-hour updates: load the previous frame into the controller's "old"
+  // plane so FAST_REFRESH only drives changed pixels (no full-screen flash).
+  // On the hour, skip this — FULL_REFRESH clears ghosting regardless.
+  if (!isHourBoundary && Storage.exists(SLEEP_FRAME_FILE)) {
+    if (loadSleepFrameBuffer()) {
+      // Seed the controller's baseline (RED RAM on SSD1677, DTM1 on UC8179)
+      // with the just-loaded old frame before we overwrite the framebuffer.
+      display.seedPreviousFrame();
+    }
+  } else {
+    // Remove stale frame file on the hour (or if missing, no-op)
+    Storage.remove(SLEEP_FRAME_FILE);
+  }
+
+  // Entering the SD stage: probe + BMP open/parse/read run under SdFat's
+  // portMAX_DELAY mutex, so a hardware stall here is the highest-probability
+  // unbounded point. The TWDT (fed at the paint boundary below) backstops it.
+  clockWallpaperStageRtc = ClockWallpaperStage::SD;
+
+  // Find the directory containing clock wallpaper BMPs. One probe of the base
+  // file also tells us whether this slot has any wallpaper at all.
+  const char* dir = "/.sleep-clock";
+  char probe[64];
+  snprintf(probe, sizeof(probe), "%s/%02d_%02d.bmp", dir, localHour, localMinute);
+  bool baseExists = Storage.exists(probe);
+  if (!baseExists) {
+    dir = "/sleep-clock";
+    snprintf(probe, sizeof(probe), "%s/%02d_%02d.bmp", dir, localHour, localMinute);
+    baseExists = Storage.exists(probe);
+  }
+
+  char path[64];
+  bool rendered = false;
+  if (baseExists) {
+    const uint16_t slot = static_cast<uint16_t>(localHour * 60 + localMinute);
+
+    // Variant count for a given minute-slot never changes between wakes, so cache
+    // it in RTC memory and only rescan flash when the slot changes (once per
+    // minute-of-day per boot instead of every wake).
+    uint8_t variantCount;
+    if (clockWallpaperCachedSlot == slot && clockWallpaperCachedVariants > 0) {
+      variantCount = clockWallpaperCachedVariants;
+    } else {
+      variantCount = 1;  // base file exists
+      for (uint8_t n = 1; n < 255; n++) {
+        snprintf(probe, sizeof(probe), "%s/%02d_%02d_%u.bmp", dir, localHour, localMinute, n);
+        if (!Storage.exists(probe)) break;
+        variantCount++;
+      }
+      clockWallpaperCachedSlot = slot;
+      clockWallpaperCachedVariants = variantCount;
+    }
+
+    // Pick the variant using the RTC-resident cycle index (zero flash writes).
+    const uint8_t pick = (variantCount > 1) ? (clockWallpaperCycleIndexRtc % variantCount) : 0;
+    if (variantCount > 1) clockWallpaperCycleIndexRtc++;
+
+    if (pick == 0) {
+      snprintf(path, sizeof(path), "%s/%02d_%02d.bmp", dir, localHour, localMinute);
+    } else {
+      snprintf(path, sizeof(path), "%s/%02d_%02d_%u.bmp", dir, localHour, localMinute, pick);
+    }
+
+    HalFile file;
+    if (Storage.openFileForRead("SLP", path, file)) {
+      Bitmap bitmap(file, true);
+      if (bitmap.parseHeaders() == BmpReaderError::Ok) {
+        // Coarse stage boundary: SD open/parse done, entering the panel paint.
+        clockWallpaperStageRtc = ClockWallpaperStage::PAINT;
+        resetTaskWatchdogIfSubscribed();
+        renderer.clearScreen();
+        renderer.drawBitmap(bitmap, 0, 0, renderer.getScreenWidth(), renderer.getScreenHeight());
+        // On the hour: HALF_REFRESH (the OEM single-pass 0xD7 clean) clears ghosting
+        // with ONE flash, unlike FULL_REFRESH's 0xF7 OTP waveform (~3 inversions).
+        // On minutes: flash-free differential FAST.
+        const auto refreshMode = isHourBoundary ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
+        renderer.displayBuffer(refreshMode);
+        rendered = true;
+      }
+      file.close();
+    }
+  }
+
+  // Save the current frame for the next wake cycle's differential update
+  if (rendered) {
+    saveSleepFrameBuffer();
+  }
+
+  // Compute seconds until next minute and go back to sleep
+  uint8_t second = 0;
+  uint32_t sleepSeconds = 60;
+  if (halClock.getSecond(second)) {
+    sleepSeconds = (second < 60) ? static_cast<uint32_t>(60 - second) : 60;
+  }
+
+  // Coarse stage boundary: entering SLEEP. No esp_task_wdt_delete() — deep sleep
+  // is a full chip reset on wake and tears the TWDT subscription down with it.
+  clockWallpaperStageRtc = ClockWallpaperStage::SLEEP;
+  resetTaskWatchdogIfSubscribed();
+
+  display.deepSleep();
+  // Clear the breadcrumb: a clean cycle always leaves NONE, so any non-NONE value
+  // surviving into a crash report means the device was mid-stage when it reset.
+  clockWallpaperStageRtc = ClockWallpaperStage::NONE;
+  powerManager.startDeepSleepWithTimer(gpio, sleepSeconds);
+}
+
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
@@ -195,9 +458,15 @@ void enterDeepSleep(bool fromTimeout = false) {
       SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
       (fromTimeout &&
        SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT);
-  // Every sleep mode leaves a complete retained frame on the e-ink panel. Keep
-  // it visible until the first useful reader or home paint replaces it.
-  APP_STATE.showBootScreen = false;
+  // Only Quick Resume and clock wallpaper persist a SLEEP_FRAME_FILE the wake
+  // path can restore as the controller's differential baseline. For those, skip
+  // the boot splash and keep the retained frame on-panel. Every other sleep mode
+  // leaves no restorable frame, so it must take the splash path on wake, which
+  // clears the panel (HalDisplay::begin -> requestResync); skipping it would
+  // ghost the sleep screen through the first FAST_REFRESH paint.
+  const bool retainsSleepFrame =
+      isQuickResumeSleep || SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CLOCK_WALLPAPER;
+  APP_STATE.showBootScreen = !retainsSleepFrame;
 
   APP_STATE.saveToFile();
 
@@ -223,6 +492,20 @@ void enterDeepSleep(bool fromTimeout = false) {
   halTiltSensor.deepSleep();
   display.deepSleep();
   LOG_DBG("MAIN", "Entering deep sleep");
+
+  // Clock wallpaper mode: sleep until the next minute boundary, then wake to
+  // update the display. Both timer and power-button wake are armed so the user
+  // can still wake the device normally. Save the framebuffer so the next wake
+  // can seed the controller's "old" plane for a flash-free differential update.
+  if (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CLOCK_WALLPAPER) {
+    saveSleepFrameBuffer();
+    uint8_t second = 0;
+    uint32_t sleepSeconds = 60;
+    if (halClock.isAvailable() && halClock.getSecond(second)) {
+      sleepSeconds = (second < 60) ? static_cast<uint32_t>(60 - second) : 60;
+    }
+    powerManager.startDeepSleepWithTimer(gpio, sleepSeconds);
+  }
 
   powerManager.startDeepSleep(gpio);
 }
@@ -265,17 +548,24 @@ void setup() {
 
   t1 = millis();
 
+  // Detect a clock-wallpaper timer wake before anything else. On a timer wake
+  // there is no USB host to enumerate, so skip the 250 ms serial-settle stall —
+  // it would otherwise burn ~250 ms of awake time on every minute-wake cycle.
+  const bool isTimerWakeBoot = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER);
+
 #ifdef ENABLE_SERIAL_LOG
   // Earliest possible Serial setup. The 250 ms stall before begin() lets the
   // USB Serial/JTAG peripheral finish power-on and lets the host complete USB
   // enumeration before we touch the CDC state — otherwise cold boot races
   // and the host has to be physically replugged for logs to flow. Warm reboot
   // worked without the delay because USB was already enumerated.
-  delay(250);
-  Serial.begin(115200);
+  if (!isTimerWakeBoot) {
+    delay(250);
+    Serial.begin(115200);
 #if LOG_SERIAL_HAS_TX_TIMEOUT
-  logSerial.setTxTimeoutMs(1);  // This is a load-bearing 1. Do not modify.
+    logSerial.setTxTimeoutMs(1);  // This is a load-bearing 1. Do not modify.
 #endif
+  }
 #endif
 
   HalSystem::begin();
@@ -293,15 +583,23 @@ void setup() {
 
   gpio.begin();
   powerManager.begin();
-  halTiltSensor.begin();
   halClock.begin();
+  // Tilt sensor is only used for page-turn gestures while reading; skip its I2C
+  // bring-up on a clock-wallpaper timer wake to shave wake time.
+  if (!isTimerWakeBoot) {
+    halTiltSensor.begin();
+  }
 
   // First of two USB samples (second below, before display bring-up): the SOF
   // verdict needs two samples a frame apart, and it must be settled before the
   // first refresh — the boot paint's light-sleep slices would otherwise kill a
   // live CDC link whenever the charge-based check reads false (full battery,
   // data-only cable). See HalGPIO::pollUsbState().
-  gpio.pollUsbState();
+  // Skip on a timer wake: no USB host to protect, and the fast path never
+  // slice-sleeps a refresh.
+  if (!isTimerWakeBoot) {
+    gpio.pollUsbState();
+  }
 
   // Light-sleep through the render task's e-ink BUSY wait (0.3-2 s of pure pin
   // polling) in short slices, waking exactly on the BUSY pin's completion level
@@ -324,6 +622,18 @@ void setup() {
   HalSystem::checkPanic();
 
   SETTINGS.loadFromFile();
+
+  // Clock wallpaper timer wake: take the fast path IMMEDIATELY after SETTINGS
+  // loads, before the other config-file reads (RECENT_BOOKS, KOREADER_STORE,
+  // OPDS_STORE, UITheme, APP_STATE). Every one of those is an SD read that costs
+  // energy on a wake that just needs to paint one BMP. The fast path only needs
+  // SETTINGS (sleep mode + timezone) and Storage, both ready here.
+  const auto wakeupReason = gpio.getWakeupReason();
+  if (wakeupReason == HalGPIO::WakeupReason::TimerWake &&
+      SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CLOCK_WALLPAPER) {
+    clockWallpaperTimerWakeRender();  // does not return
+  }
+
   APP_STATE.loadFromFile();
   RECENT_BOOKS.loadFromFile();
   I18N.setLanguage(static_cast<Language>(SETTINGS.language));
@@ -332,7 +642,6 @@ void setup() {
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
 
-  const auto wakeupReason = gpio.getWakeupReason();
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton:
       LOG_DBG("MAIN", "Verifying power button press duration");
@@ -421,6 +730,11 @@ void setup() {
         } else {
           renderer.displayBuffer(HalDisplay::HALF_REFRESH);
         }
+      } else {
+        // No restorable frame (e.g. a stale one-shot flag, or the file was lost):
+        // fall back to the splash, which clears the panel instead of leaving the
+        // controller's unseeded baseline to ghost through the first paint.
+        activityManager.goToBoot();
       }
       break;
     case BootResume::Splash:

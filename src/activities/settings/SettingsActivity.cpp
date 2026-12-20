@@ -2,6 +2,7 @@
 
 #include <BoardConfig.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <HalDisplay.h>
 #include <Logging.h>
 
@@ -11,6 +12,8 @@
 
 #include "ButtonRemapActivity.h"
 #include "ClearCacheActivity.h"
+#include "ClockOffsetActivity.h"
+#include "ClockSyncActivity.h"
 #include "CrossPointSettings.h"
 #include "FontDownloadActivity.h"
 #include "KOReaderSettingsActivity.h"
@@ -79,6 +82,12 @@ void SettingsActivity::rebuildSettingsLists() {
   }
 
   // Append device-only ACTION items
+  if (halClock.isAvailable() || SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CLOCK_WALLPAPER) {
+    const auto position = std::find_if(displaySettings.begin(), displaySettings.end(), [](const SettingInfo& s) {
+      return s.valuePtr == &CrossPointSettings::hideBatteryPercentage;
+    });
+    displaySettings.insert(position, SettingInfo::Action(StrId::STR_CLOCK_UTC_OFFSET, SettingAction::ClockOffset));
+  }
   if (!BoardConfig::hasTouch()) {
     controlsSettings.insert(controlsSettings.begin(),
                             SettingInfo::Action(StrId::STR_REMAP_FRONT_BUTTONS, SettingAction::RemapFrontButtons));
@@ -271,11 +280,22 @@ void SettingsActivity::toggleCurrentSetting() {
       const auto valuePtr = setting.valuePtr;
       optionPopup.show(setting.nameId, setting.enumValues.data(), static_cast<int>(setting.enumValues.size()),
                        currentValue, [this, valuePtr, sleepScreenChanged, quickResumeTimeoutChanged](int idx) {
+                         const uint8_t prev = SETTINGS.*valuePtr;
                          SETTINGS.*valuePtr = idx;
                          syncQuickResumeTimeoutForSleepScreen(sleepScreenChanged, quickResumeTimeoutChanged);
                          SETTINGS.saveToFile();
                          rebuildSettingsLists();
                          applyUiSettingChange(valuePtr);
+                         // A newly selected Clock Wallpaper asks for the time zone, then syncs.
+                         if (sleepScreenChanged && idx == CrossPointSettings::SLEEP_SCREEN_MODE::CLOCK_WALLPAPER &&
+                             prev != CrossPointSettings::SLEEP_SCREEN_MODE::CLOCK_WALLPAPER) {
+                           startActivityForResult(std::make_unique<ClockOffsetActivity>(renderer, mappedInput, true),
+                                                  [this](const ActivityResult&) {
+                                                    startActivityForResult(
+                                                        std::make_unique<ClockSyncActivity>(renderer, mappedInput),
+                                                        [](const ActivityResult&) {});
+                                                  });
+                         }
                        });
       requestUpdate();
       return;
@@ -364,6 +384,9 @@ void SettingsActivity::toggleCurrentSetting() {
                                  rebuildSettingsLists();
                                });
         break;
+      case SettingAction::ClockOffset:
+        startActivityForResult(std::make_unique<ClockOffsetActivity>(renderer, mappedInput), resultHandler);
+        break;
       case SettingAction::None:
         // Do nothing
         break;
@@ -451,6 +474,12 @@ std::string SettingsActivity::settingValueText(const SettingInfo& setting) {
     }
     return std::to_string(SETTINGS.*(setting.valuePtr));
   }
+  if (setting.action == SettingAction::ClockOffset) {
+    char buf[16];
+    HalClock::formatUtcOffset(buf, sizeof(buf),
+                              halClock.effectiveOffsetQ(SETTINGS.clockUtcOffsetQ, SETTINGS.clockDstAuto));
+    return buf;
+  }
   return "";
 }
 
@@ -508,10 +537,11 @@ void SettingsActivity::render(RenderLock&&) {
   renderUi();
 
   const int ring = ringPos();
-  const auto confirmLabel =
-      (ring == 0) ? I18N.get(categoryNames[(selectedCategoryIndex + 1) % categoryCount])
-                  : (ring > 0 && (*currentSettings)[ring - 1].nameId == StrId::STR_TIME_TO_SLEEP ? tr(STR_SELECT)
-                                                                                                 : tr(STR_TOGGLE));
+  const auto* row = ring > 0 ? &(*currentSettings)[ring - 1] : nullptr;
+  const bool opensPicker =
+      row && (row->nameId == StrId::STR_TIME_TO_SLEEP || row->action == SettingAction::ClockOffset);
+  const auto confirmLabel = (ring == 0) ? I18N.get(categoryNames[(selectedCategoryIndex + 1) % categoryCount])
+                                        : (opensPicker ? tr(STR_SELECT) : tr(STR_TOGGLE));
 
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirmLabel, tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "ClockOffsetStep.h"
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
@@ -20,42 +21,14 @@ namespace {
 constexpr fui::ActionId ACTION_FIELD = 1;
 constexpr fui::ActionId ACTION_STEP = 2;
 
-constexpr uint8_t MAX_POS_HOURS = 14;
-constexpr uint8_t MAX_NEG_HOURS = 12;
-constexpr uint8_t MINUTE_STEPS = 4;  // 0, 15, 30, 45
 constexpr uint8_t MINUTES_PER_QUARTER = 15;
-constexpr uint8_t BIAS_QUARTER_HOURS = 48;  // 0 stored = UTC-12, 48 stored = UTC+0
+constexpr int BIAS_QUARTER_HOURS = 48;  // 0 stored = UTC-12, 48 stored = UTC+0
 constexpr int TOUCH_BUTTON_SIZE = 44;
 constexpr int TOUCH_BUTTON_GAP = 18;
-
-// Convert a (sign, hours, quarter) triple into the biased storage value.
-// Returns a value in [0, 104].
-uint8_t encodeOffset(uint8_t sign, uint8_t hours, uint8_t quarter) {
-  int signedQuarter = static_cast<int>(hours) * 4 + static_cast<int>(quarter);
-  if (sign == 1) signedQuarter = -signedQuarter;
-  int biased = signedQuarter + BIAS_QUARTER_HOURS;
-  if (biased < 0) biased = 0;
-  if (biased > 104) biased = 104;
-  return static_cast<uint8_t>(biased);
-}
-
-// Decompose the biased storage value into (sign, hours, quarter).
-void decodeOffset(uint8_t biased, uint8_t& sign, uint8_t& hours, uint8_t& quarter) {
-  if (biased > 104) biased = BIAS_QUARTER_HOURS;
-  int signedQuarter = static_cast<int>(biased) - BIAS_QUARTER_HOURS;
-  if (signedQuarter < 0) {
-    sign = 1;
-    signedQuarter = -signedQuarter;
-  } else {
-    sign = 0;
-  }
-  hours = static_cast<uint8_t>(signedQuarter / 4);
-  quarter = static_cast<uint8_t>(signedQuarter % 4);
-}
 }  // namespace
 
-ClockOffsetActivity::ClockOffsetActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
-    : Activity("ClockOffset", renderer, mappedInput), UiAppHost(renderer) {}
+ClockOffsetActivity::ClockOffsetActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const bool syncFollows)
+    : Activity("ClockOffset", renderer, mappedInput), UiAppHost(renderer), syncFollows(syncFollows) {}
 
 void ClockOffsetActivity::onEnter() {
   Activity::onEnter();
@@ -74,54 +47,52 @@ void ClockOffsetActivity::onExit() {
 }
 
 void ClockOffsetActivity::loadFromSettings() {
-  decodeOffset(SETTINGS.clockUtcOffsetQ, sign, hours, minutesQuarter);
-  clampForSign();
+  const uint8_t biased = SETTINGS.clockUtcOffsetQ > 104 ? BIAS_QUARTER_HOURS : SETTINGS.clockUtcOffsetQ;
+  quarters = static_cast<int>(biased) - BIAS_QUARTER_HOURS;
+  dstAuto = SETTINGS.clockDstAuto != 0;
 }
 
 void ClockOffsetActivity::saveToSettings() const {
-  const uint8_t encoded = encodeOffset(sign, hours, minutesQuarter);
-  if (encoded == SETTINGS.clockUtcOffsetQ) return;
+  const auto encoded = static_cast<uint8_t>(quarters + BIAS_QUARTER_HOURS);
+  const uint8_t dst = dstAuto ? 1 : 0;
+  if (encoded == SETTINGS.clockUtcOffsetQ && dst == SETTINGS.clockDstAuto) return;
   SETTINGS.clockUtcOffsetQ = encoded;
+  SETTINGS.clockDstAuto = dst;
   SETTINGS.saveToFile();
 }
 
-void ClockOffsetActivity::clampForSign() {
-  const uint8_t maxHours = (sign == 1) ? MAX_NEG_HOURS : MAX_POS_HOURS;
-  if (hours > maxHours) hours = maxHours;
-  // At the absolute boundary (-12:00 or +14:00) only :00 is valid.
-  if (hours == maxHours && minutesQuarter != 0) {
-    minutesQuarter = 0;
-  }
-}
-
-void ClockOffsetActivity::adjustActiveField(int delta) {
+void ClockOffsetActivity::adjustActiveField(const int delta) {
   switch (activeField) {
-    case FIELD_SIGN: {
-      sign = static_cast<uint8_t>((sign + 1) % 2);
-      clampForSign();
-      break;
-    }
-    case FIELD_HOURS: {
-      const uint8_t maxHours = (sign == 1) ? MAX_NEG_HOURS : MAX_POS_HOURS;
-      const int next = (static_cast<int>(hours) + delta + (maxHours + 1)) % (maxHours + 1);
-      hours = static_cast<uint8_t>(next);
-      clampForSign();
-      break;
-    }
-    case FIELD_MINUTES: {
-      // At the boundary hour, lock minutes to :00.
-      const uint8_t maxHours = (sign == 1) ? MAX_NEG_HOURS : MAX_POS_HOURS;
-      if (hours == maxHours) {
-        minutesQuarter = 0;
-        break;
+    case FIELD_SIGN:
+      if ((delta > 0 && quarters < 0) || (delta < 0 && quarters > 0)) {
+        quarters = std::clamp(-quarters, clockoffset::MIN_QUARTERS, clockoffset::MAX_QUARTERS);
       }
-      const int next = (static_cast<int>(minutesQuarter) + delta + MINUTE_STEPS) % MINUTE_STEPS;
-      minutesQuarter = static_cast<uint8_t>(next);
       break;
-    }
+    case FIELD_HOURS:
+      quarters = clockoffset::step(quarters, delta * 4);
+      break;
+    case FIELD_MINUTES:
+      quarters = clockoffset::step(quarters, delta);
+      break;
+    case FIELD_DST:
+      dstAuto = !dstAuto;
+      break;
     default:
       break;
   }
+}
+
+void ClockOffsetActivity::formatDstText(char* buf, const size_t bufSize) const {
+  snprintf(buf, bufSize, "%s: %s", tr(STR_DAYLIGHT_SAVING), dstAuto ? tr(STR_DST_AUTO) : tr(STR_STATE_OFF));
+}
+
+Rect ClockOffsetActivity::getDstRect() const {
+  char text[64];
+  formatDstText(text, sizeof(text));
+  const int width = renderer.getTextWidth(UI_12_FONT_ID, text, EpdFontFamily::BOLD) + 12;
+  const int fieldHeight = renderer.getLineHeight(UI_12_FONT_ID) + 2;
+  const int y = renderer.getScreenHeight() / 2 - 40 + fieldHeight + 16;
+  return Rect{(renderer.getScreenWidth() - width) / 2, y, width, fieldHeight};
 }
 
 void ClockOffsetActivity::getFieldRects(Rect& signRect, Rect& hoursRect, Rect& minutesRect) const {
@@ -206,19 +177,19 @@ void ClockOffsetActivity::loop() {
   }
 
   buttonNavigator.onNextRelease([this] {
-    adjustActiveField(+1);
+    adjustActiveField(-1);
     requestUpdate();
   });
   buttonNavigator.onPreviousRelease([this] {
-    adjustActiveField(-1);
-    requestUpdate();
-  });
-  buttonNavigator.onNextContinuous([this] {
     adjustActiveField(+1);
     requestUpdate();
   });
-  buttonNavigator.onPreviousContinuous([this] {
+  buttonNavigator.onNextContinuous([this] {
     adjustActiveField(-1);
+    requestUpdate();
+  });
+  buttonNavigator.onPreviousContinuous([this] {
+    adjustActiveField(+1);
     requestUpdate();
   });
 }
@@ -227,12 +198,12 @@ void ClockOffsetActivity::onFieldEvent(const fui::ActionEvent& event, void* user
   auto* self = static_cast<ClockOffsetActivity*>(user);
   const Field touched = static_cast<Field>(event.value);
   if (self->routedRelease) {
-    // Tap: the sign field toggles, the other fields become active.
+    // Tap: the sign and daylight saving fields toggle, the others become active.
+    self->activeField = touched;
     if (touched == FIELD_SIGN) {
-      self->activeField = FIELD_SIGN;
+      self->adjustActiveField(self->quarters < 0 ? +1 : -1);
+    } else if (touched == FIELD_DST) {
       self->adjustActiveField(+1);
-    } else {
-      self->activeField = touched;
     }
     self->requestUpdate();
     return;
@@ -273,6 +244,7 @@ void ClockOffsetActivity::buildOffsetScreen(UiScreen& screen) {
   screen.frame().hit(toFui(signRect), ACTION_FIELD, FIELD_SIGN, fieldMask);
   screen.frame().hit(toFui(hoursRect), ACTION_FIELD, FIELD_HOURS, fieldMask);
   screen.frame().hit(toFui(minutesRect), ACTION_FIELD, FIELD_MINUTES, fieldMask);
+  screen.frame().hit(toFui(getDstRect()), ACTION_FIELD, FIELD_DST, fieldMask);
 
   Rect minusRect;
   Rect plusRect;
@@ -299,11 +271,12 @@ void ClockOffsetActivity::render(RenderLock&&) {
   const int lineHeight = renderer.getLineHeight(UI_12_FONT_ID);
   const int fieldHeight = lineHeight + 2;
 
-  char signStr[2] = {sign == 1 ? '-' : '+', '\0'};
+  const int magnitude = quarters < 0 ? -quarters : quarters;
+  char signStr[2] = {quarters < 0 ? '-' : '+', '\0'};
   char hoursStr[8];
-  snprintf(hoursStr, sizeof(hoursStr), "%d", hours);
+  snprintf(hoursStr, sizeof(hoursStr), "%d", magnitude / 4);
   char minutesStr[8];
-  snprintf(minutesStr, sizeof(minutesStr), "%02d", minutesQuarter * MINUTES_PER_QUARTER);
+  snprintf(minutesStr, sizeof(minutesStr), "%02d", (magnitude % 4) * MINUTES_PER_QUARTER);
 
   const int labelWidth = widthOf("UTC");
   const int signBoxW = std::max(widthOf("+"), widthOf("-")) + fieldPaddingX * 2;
@@ -339,6 +312,16 @@ void ClockOffsetActivity::render(RenderLock&&) {
 
   drawField(minutesStr, x, minutesBoxW, FIELD_MINUTES);
 
+  {
+    const Rect rect = getDstRect();
+    const bool selected = activeField == FIELD_DST;
+    renderer.fillRectDither(rect.x, rect.y, rect.width, rect.height, selected ? Color::LightGray : Color::White);
+    renderer.drawRect(rect.x, rect.y, rect.width, rect.height, true);
+    char text[64];
+    formatDstText(text, sizeof(text));
+    renderer.drawText(UI_12_FONT_ID, rect.x + 6, rect.y, text, true, EpdFontFamily::BOLD);
+  }
+
   if (mappedInput.hasTouch()) {
     Rect minusRect;
     Rect plusRect;
@@ -355,15 +338,23 @@ void ClockOffsetActivity::render(RenderLock&&) {
   }
 
   // Live preview of the resulting wall-clock time, so users can verify against a watch.
-  if (halClock.isAvailable()) {
+  {
     char timeBuf[9];
-    const uint8_t encoded = encodeOffset(sign, hours, minutesQuarter);
-    if (halClock.formatTime(timeBuf, sizeof(timeBuf), encoded, SETTINGS.clockFormat == 1)) {
-      // 24 bytes did not even hold the label itself once translated: STR_CURRENT_TIME
-      // is 26 bytes in Russian, 24 in Arabic and Ukrainian. See ClockSyncActivity.
-      char preview[64];
-      snprintf(preview, sizeof(preview), "%s %s", tr(STR_CURRENT_TIME), timeBuf);
-      renderer.drawCenteredText(UI_10_FONT_ID, centreY + 60, preview);
+    const auto encoded = static_cast<uint8_t>(quarters + BIAS_QUARTER_HOURS);
+    if (halClock.formatTime(timeBuf, sizeof(timeBuf), encoded, dstAuto, SETTINGS.clockFormat == 1)) {
+      char offsetBuf[16];
+      HalClock::formatUtcOffset(offsetBuf, sizeof(offsetBuf), halClock.effectiveOffsetQ(encoded, dstAuto));
+      // Sized for the longest translated label.
+      char preview[80];
+      snprintf(preview, sizeof(preview), "%s %s (%s)", tr(STR_CURRENT_TIME), timeBuf, offsetBuf);
+      renderer.drawCenteredText(UI_10_FONT_ID, centreY + 90, preview);
+    } else {
+      const char* message = syncFollows ? tr(STR_CLOCK_SYNC_NEXT) : tr(STR_CLOCK_SYNC_TO_PREVIEW);
+      int y = centreY + 90;
+      for (const auto& line : renderer.wrappedText(UI_10_FONT_ID, message, pageWidth - 40, 3)) {
+        renderer.drawCenteredText(UI_10_FONT_ID, y, line.c_str());
+        y += renderer.getLineHeight(UI_10_FONT_ID);
+      }
     }
   }
 

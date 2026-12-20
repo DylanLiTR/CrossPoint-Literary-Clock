@@ -515,10 +515,13 @@ void WifiSelectionActivity::checkConnectionStatus() {
             WiFi.RSSI());
 #endif
 
-    // Sync RTC from NTP on the first successful WiFi connection only. The DS3231
-    // drifts ~2 ppm so one sync is enough; users can force a re-sync from
-    // Settings > Customise Status Bar > Sync clock now.
-    if (halClock.isAvailable() && !SETTINGS.clockHasBeenSynced) {
+    // Sync time from NTP on WiFi connect. On devices with an RTC, the hardware
+    // clock is updated. On devices without (e.g. X4), the ESP32 system time is
+    // set and persists across deep sleep. When Clock Wallpaper mode is active,
+    // always re-sync for accuracy; otherwise sync only once.
+    const bool shouldSync =
+        !SETTINGS.clockHasBeenSynced || SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CLOCK_WALLPAPER;
+    if (shouldSync) {
       if (halClock.syncFromNTP()) {
         SETTINGS.clockHasBeenSynced = 1;
         SETTINGS.saveToFile();

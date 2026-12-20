@@ -3,6 +3,7 @@
 #include <string>
 
 #include "Arduino.h"
+#include "ClockWallpaperStage.h"
 #include "HalStorage.h"
 #include "Logging.h"
 #include "esp_debug_helpers.h"
@@ -136,6 +137,10 @@ std::string getPanicInfo(bool full) {
 
     info += "CrossPoint version: " CROSSPOINT_VERSION;
     info += "\n\nPanic reason: " + std::string(panicMessage);
+    // Name the clock-wallpaper fast-path stage in flight when the reset hit.
+    // NONE (the cleared value) reports "no stage in flight" so a non-litclock
+    // panic is not misattributed to the fast path.
+    info += "\n\nClock wallpaper stage: " + std::string(clockWallpaperStageLabel(clockWallpaperStageRtc));
     info += "\n\nLast logs:\n" + getLastLogs();
     info += "\n\nStack memory:\n";
 
